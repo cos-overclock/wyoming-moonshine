@@ -21,13 +21,24 @@ class Transcriber(Protocol):
 
 
 def create_transcriber(
-    backend_name: str, model_name: str, data_dir: Optional[Path] = None
+    backend_name: str,
+    model_name: str,
+    data_dir: Optional[Path] = None,
+    models_dir: Optional[Path] = None,
+    model_precision: str = "float",
+    offline: bool = False,
 ) -> Transcriber:
     """Create a backend-specific transcriber."""
     if backend_name != "moonshine-onnx":
         raise ValueError(f"Unsupported backend: {backend_name}")
 
-    return MoonshineOnnxTranscriber(model_name=model_name, data_dir=data_dir)
+    return MoonshineOnnxTranscriber(
+        model_name=model_name,
+        data_dir=data_dir,
+        models_dir=models_dir,
+        model_precision=model_precision,
+        offline=offline,
+    )
 
 
 class ModelLoader:
@@ -40,11 +51,17 @@ class ModelLoader:
         model_name: str,
         preferred_language: Optional[str] = None,
         data_dir: Optional[Union[str, Path]] = None,
+        models_dir: Optional[Union[str, Path]] = None,
+        model_precision: str = "float",
+        offline: bool = False,
     ) -> None:
         self.backend_name = backend_name
         self.model_name = model_name
         self.preferred_language = preferred_language
         self.data_dir = Path(data_dir) if data_dir else None
+        self.models_dir = Path(models_dir) if models_dir else None
+        self.model_precision = model_precision
+        self.offline = offline
 
         self._transcriber: Optional[Transcriber] = None
         self._load_lock = asyncio.Lock()
@@ -63,6 +80,9 @@ class ModelLoader:
                     self.backend_name,
                     self.model_name,
                     self.data_dir,
+                    self.models_dir,
+                    self.model_precision,
+                    self.offline,
                 )
 
         return self._transcriber
@@ -84,15 +104,30 @@ class ModelLoader:
 class MoonshineOnnxTranscriber:
     """Concrete adapter for the useful-moonshine-onnx API."""
 
-    def __init__(self, *, model_name: str, data_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        *,
+        model_name: str,
+        data_dir: Optional[Path] = None,
+        models_dir: Optional[Path] = None,
+        model_precision: str = "float",
+        offline: bool = False,
+    ) -> None:
         self.model_name = model_name
         self.data_dir = data_dir
+        self.models_dir = models_dir
+        self.model_precision = model_precision
+        self.offline = offline
 
         if self.data_dir is not None:
             self.data_dir.mkdir(parents=True, exist_ok=True)
             cache_dir = str(self.data_dir)
             os.environ.setdefault("HF_HOME", cache_dir)
             os.environ.setdefault("XDG_CACHE_HOME", cache_dir)
+
+        if self.offline:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
         self._module = importlib.import_module("moonshine_onnx")
         self._model = self._load_model()
@@ -118,11 +153,24 @@ class MoonshineOnnxTranscriber:
     def _load_model(self) -> Any:
         """Instantiate MoonshineOnnxModel using either a local weights dir or HF model name."""
         model_class = self._module.MoonshineOnnxModel
-        models_dir = _resolve_local_models_dir(self.data_dir, self.model_name)
+        models_dir = _resolve_local_models_dir(
+            self.models_dir or self.data_dir,
+            self.model_name,
+            self.model_precision,
+        )
         if models_dir is not None:
-            return model_class(models_dir=str(models_dir), model_name=self.model_name)
+            return _create_moonshine_model(
+                model_class,
+                models_dir=str(models_dir),
+                model_name=self.model_name,
+                model_precision=self.model_precision,
+            )
 
-        return model_class(model_name=self.model_name)
+        return _create_moonshine_model(
+            model_class,
+            model_name=self.model_name,
+            model_precision=self.model_precision,
+        )
 
 
 def _normalize_transcript_result(result: Any) -> Optional[str]:
@@ -192,18 +240,22 @@ def _create_silent_wav() -> Path:
     return wav_path
 
 
-def _resolve_local_models_dir(data_dir: Optional[Path], model_name: str) -> Optional[Path]:
+def _resolve_local_models_dir(
+    models_dir: Optional[Path],
+    model_name: str,
+    model_precision: str,
+) -> Optional[Path]:
     """Return a directory that contains Moonshine ONNX weights if one is present."""
-    if data_dir is None:
+    if models_dir is None:
         return None
 
     model_leaf = _model_leaf_from_name(model_name)
     candidates = [
-        data_dir,
-        data_dir / model_leaf,
-        data_dir / model_leaf / "float",
-        data_dir / "onnx" / "merged" / model_leaf,
-        data_dir / "onnx" / "merged" / model_leaf / "float",
+        models_dir,
+        models_dir / model_leaf,
+        models_dir / model_leaf / model_precision,
+        models_dir / "onnx" / "merged" / model_leaf,
+        models_dir / "onnx" / "merged" / model_leaf / model_precision,
     ]
     for candidate in candidates:
         if _is_models_dir(candidate):
@@ -220,3 +272,16 @@ def _is_models_dir(path: Path) -> bool:
 
 def _model_leaf_from_name(model_name: str) -> str:
     return model_name.split("/")[-1]
+
+
+def _create_moonshine_model(model_class: Any, **kwargs: Any) -> Any:
+    """Instantiate MoonshineOnnxModel with a compatibility fallback for older signatures."""
+    try:
+        return model_class(**kwargs)
+    except TypeError as err:
+        if "model_precision" not in str(err):
+            raise
+
+    fallback_kwargs = dict(kwargs)
+    fallback_kwargs.pop("model_precision", None)
+    return model_class(**fallback_kwargs)

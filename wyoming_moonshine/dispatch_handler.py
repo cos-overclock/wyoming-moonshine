@@ -11,6 +11,7 @@ from typing import Optional
 
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
+from wyoming.error import Error
 from wyoming.event import Event
 from wyoming.info import Describe, Info
 from wyoming.server import AsyncEventHandler
@@ -32,6 +33,7 @@ class DispatchEventHandler(AsyncEventHandler):
         self._transcriber: Optional[Transcriber] = None
         self._transcriber_future: Optional[asyncio.Task[Transcriber]] = None
         self._has_audio = False
+        self._request_error: Optional[Error] = None
 
         self._wav_dir = tempfile.TemporaryDirectory()
         self._wav_path = os.path.join(self._wav_dir.name, "speech.wav")
@@ -55,7 +57,18 @@ class DispatchEventHandler(AsyncEventHandler):
             return True
 
         if AudioChunk.is_type(event.type):
-            chunk = self._audio_converter.convert(AudioChunk.from_event(event))
+            if self._request_error is not None:
+                return True
+
+            try:
+                chunk = self._audio_converter.convert(AudioChunk.from_event(event))
+            except ValueError as err:
+                self._set_request_error(
+                    code="invalid-audio",
+                    text=f"Invalid audio stream: {err}",
+                    log_level=logging.WARNING,
+                )
+                return True
 
             if self._wav_file is None:
                 self._wav_file = wave.open(self._wav_path, "wb")
@@ -76,8 +89,26 @@ class DispatchEventHandler(AsyncEventHandler):
         if AudioStop.is_type(event.type):
             transcript_text = ""
 
-            if self._has_audio:
-                transcript_text = await self._transcribe_current_audio()
+            if self._request_error is not None:
+                await self.write_event(self._request_error.event())
+            elif self._has_audio:
+                try:
+                    transcript_text = await self._transcribe_current_audio()
+                except ValueError as err:
+                    self._set_request_error(
+                        code="invalid-audio",
+                        text=f"Audio rejected by Moonshine: {err}",
+                        log_level=logging.WARNING,
+                    )
+                    await self.write_event(self._request_error.event())
+                except Exception as err:
+                    self._set_request_error(
+                        code="transcription-failed",
+                        text="Moonshine transcription failed",
+                        log_level=logging.ERROR,
+                        exc_info=err,
+                    )
+                    await self.write_event(self._request_error.event())
 
             _LOGGER.info("Transcript: %s", transcript_text)
             await self.write_event(_transcript_event(transcript_text, self._language))
@@ -120,6 +151,18 @@ class DispatchEventHandler(AsyncEventHandler):
         self._transcriber = None
         self._transcriber_future = None
         self._language = None
+        self._request_error = None
+
+    def _set_request_error(
+        self,
+        *,
+        code: str,
+        text: str,
+        log_level: int,
+        exc_info: Optional[BaseException] = None,
+    ) -> None:
+        self._request_error = Error(text=text, code=code)
+        _LOGGER.log(log_level, text, exc_info=exc_info)
 
 
 def _transcript_event(text: str, language: Optional[str]) -> Event:

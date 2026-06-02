@@ -1,3 +1,4 @@
+import os
 import wave
 from pathlib import Path
 
@@ -22,8 +23,24 @@ async def test_model_loader_caches_transcriber(monkeypatch) -> None:
         def transcribe(self, wav_path, language=None) -> str:
             return f"{wav_path}:{language}"
 
-    def fake_create_transcriber(backend_name: str, model_name: str, data_dir=None):
-        created.append((backend_name, model_name, data_dir))
+    def fake_create_transcriber(
+        backend_name: str,
+        model_name: str,
+        data_dir=None,
+        models_dir=None,
+        model_precision="float",
+        offline=False,
+    ):
+        created.append(
+            (
+                backend_name,
+                model_name,
+                data_dir,
+                models_dir,
+                model_precision,
+                offline,
+            )
+        )
         return FakeTranscriber()
 
     monkeypatch.setattr(models, "create_transcriber", fake_create_transcriber)
@@ -32,13 +49,25 @@ async def test_model_loader_caches_transcriber(monkeypatch) -> None:
         backend_name="moonshine-onnx",
         model_name="moonshine/base",
         preferred_language="en",
+        models_dir="C:\\models",
+        model_precision="float",
+        offline=True,
     )
 
     first = await loader.load_transcriber()
     second = await loader.load_transcriber("ja")
 
     assert first is second
-    assert created == [("moonshine-onnx", "moonshine/base", None)]
+    assert created == [
+        (
+            "moonshine-onnx",
+            "moonshine/base",
+            None,
+            Path("C:\\models"),
+            "float",
+            True,
+        )
+    ]
 
 
 def test_moonshine_transcriber_uses_module_model_and_transcribe(
@@ -92,7 +121,7 @@ def test_moonshine_transcriber_uses_local_models_dir(
 
     transcriber = models.MoonshineOnnxTranscriber(
         model_name="moonshine/base",
-        data_dir=tmp_path,
+        models_dir=tmp_path,
     )
 
     assert transcriber.transcribe(wav_path, "en") == "hello world"
@@ -100,6 +129,42 @@ def test_moonshine_transcriber_uses_local_models_dir(
         "models_dir": str(models_dir),
         "model_name": "moonshine/base",
     }
+
+
+def test_moonshine_transcriber_passes_precision_and_offline(
+    monkeypatch, tmp_path: Path
+) -> None:
+    created = {}
+
+    class FakeModule:
+        class MoonshineOnnxModel:
+            def __init__(self, *, models_dir=None, model_name=None, model_precision=None):
+                created["models_dir"] = models_dir
+                created["model_name"] = model_name
+                created["model_precision"] = model_precision
+
+        def transcribe(self, wav_path_arg: str, model=None):
+            return "ok"
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+    monkeypatch.setattr(models.importlib, "import_module", lambda name: FakeModule())
+
+    transcriber = models.MoonshineOnnxTranscriber(
+        model_name="moonshine/base",
+        data_dir=tmp_path,
+        model_precision="float",
+        offline=True,
+    )
+
+    assert transcriber.model_precision == "float"
+    assert created == {
+        "models_dir": None,
+        "model_name": "moonshine/base",
+        "model_precision": "float",
+    }
+    assert os.environ["HF_HUB_OFFLINE"] == "1"
+    assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
 
 
 def test_moonshine_transcriber_surfaces_audio_size_errors(

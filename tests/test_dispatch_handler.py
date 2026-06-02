@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 from wyoming.asr import Transcribe, Transcript
-from wyoming.audio import AudioStart, AudioStop, wav_to_chunks
+from wyoming.audio import AudioChunk, AudioStart, AudioStop, wav_to_chunks
+from wyoming.error import Error
 
 from wyoming_moonshine.__main__ import build_info
 from wyoming_moonshine.dispatch_handler import DispatchEventHandler
@@ -35,6 +36,16 @@ class FakeLoader:
     async def load_transcriber(self, language=None):
         self.calls.append(language)
         return self.transcriber
+
+
+class FailingTranscriber(FakeTranscriber):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def transcribe(self, wav_path, language=None) -> str:
+        self.calls.append((wav_path, language))
+        raise self.error
 
 
 @pytest.mark.asyncio
@@ -102,3 +113,85 @@ async def test_dispatch_handler_returns_empty_transcript_without_audio() -> None
     transcript = Transcript.from_event(written_events[-1])
     assert transcript.text == ""
     assert transcriber.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dispatch_handler_reports_invalid_audio_stream() -> None:
+    transcriber = FakeTranscriber()
+    loader = FakeLoader(transcriber)
+    handler = DispatchEventHandler(
+        build_info("moonshine/base", "en", "moonshine-onnx"),
+        loader,
+        object(),
+        object(),
+    )
+
+    written_events = []
+
+    async def fake_write_event(event) -> None:
+        written_events.append(event)
+
+    handler.write_event = fake_write_event  # type: ignore[method-assign]
+
+    def raise_invalid_audio(chunk):
+        raise ValueError("Cannot convert to channels: 3")
+
+    handler._audio_converter.convert = raise_invalid_audio  # type: ignore[method-assign]
+
+    assert await handler.handle_event(Transcribe(language="en").event()) is True
+    assert await handler.handle_event(
+        AudioStart(rate=16000, width=2, channels=1).event()
+    ) is True
+    assert await handler.handle_event(
+        AudioChunk(rate=16000, width=2, channels=1, audio=b"\x00\x00").event()
+    ) is True
+    assert await handler.handle_event(AudioStop().event()) is False
+
+    error_event = Error.from_event(written_events[0])
+    assert error_event.code == "invalid-audio"
+    assert "Invalid audio stream" in error_event.text
+
+    transcript = Transcript.from_event(written_events[1])
+    assert transcript.text == ""
+    assert transcriber.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dispatch_handler_reports_backend_failure(tmp_path: Path) -> None:
+    wav_path = tmp_path / "utterance.wav"
+    _write_test_wav(wav_path)
+
+    transcriber = FailingTranscriber(RuntimeError("boom"))
+    loader = FakeLoader(transcriber)
+    handler = DispatchEventHandler(
+        build_info("moonshine/base", "en", "moonshine-onnx"),
+        loader,
+        object(),
+        object(),
+    )
+
+    written_events = []
+
+    async def fake_write_event(event) -> None:
+        written_events.append(event)
+
+    handler.write_event = fake_write_event  # type: ignore[method-assign]
+
+    assert await handler.handle_event(Transcribe(language="ja").event()) is True
+    assert await handler.handle_event(
+        AudioStart(rate=16000, width=2, channels=1).event()
+    ) is True
+
+    with wave.open(str(wav_path), "rb") as wav_file:
+        for chunk in wav_to_chunks(wav_file, 512):
+            assert await handler.handle_event(chunk.event()) is True
+
+    assert await handler.handle_event(AudioStop().event()) is False
+
+    error_event = Error.from_event(written_events[0])
+    assert error_event.code == "transcription-failed"
+    assert error_event.text == "Moonshine transcription failed"
+
+    transcript = Transcript.from_event(written_events[1])
+    assert transcript.text == ""
+    assert transcript.language == "ja"

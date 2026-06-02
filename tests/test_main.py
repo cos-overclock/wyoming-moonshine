@@ -11,7 +11,32 @@ def test_parse_args_defaults() -> None:
     assert args.model == "moonshine/base"
     assert args.language == "en"
     assert args.backend == "moonshine-onnx"
+    assert args.model_precision == "float"
+    assert args.models_dir is None
+    assert args.offline is False
     assert args.warmup is False
+
+
+def test_parse_args_runtime_options() -> None:
+    parser = create_parser()
+    args = parser.parse_args(
+        [
+            "--models-dir",
+            "C:\\models",
+            "--data-dir",
+            "C:\\cache",
+            "--model-precision",
+            "float",
+            "--offline",
+            "--warmup",
+        ]
+    )
+
+    assert args.models_dir == "C:\\models"
+    assert args.data_dir == "C:\\cache"
+    assert args.model_precision == "float"
+    assert args.offline is True
+    assert args.warmup is True
 
 
 def test_build_info_event_structure() -> None:

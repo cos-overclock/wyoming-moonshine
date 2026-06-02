@@ -46,7 +46,21 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--data-dir",
-        help="Optional cache/model directory for Moonshine downloads",
+        help="Optional cache directory for Moonshine downloads",
+    )
+    parser.add_argument(
+        "--models-dir",
+        help="Optional local Moonshine model directory or parent directory containing ONNX weights",
+    )
+    parser.add_argument(
+        "--model-precision",
+        default="float",
+        help="Moonshine model precision to request, e.g. float",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Disable Hugging Face network access and use cached/local model files only",
     )
     parser.add_argument(
         "--warmup",
@@ -121,6 +135,9 @@ async def async_main(argv: Optional[Sequence[str]] = None) -> None:
         model_name=args.model,
         preferred_language=args.language,
         data_dir=args.data_dir,
+        models_dir=args.models_dir,
+        model_precision=args.model_precision,
+        offline=args.offline,
     )
     wyoming_info = build_info(args.model, args.language, args.backend)
 
@@ -130,11 +147,13 @@ async def async_main(argv: Optional[Sequence[str]] = None) -> None:
 
     server = AsyncServer.from_uri(args.uri)
     _LOGGER.info(
-        "Starting Wyoming Moonshine server on %s with model=%s language=%s backend=%s",
+        "Starting Wyoming Moonshine server on %s with model=%s language=%s backend=%s precision=%s offline=%s",
         args.uri,
         args.model,
         args.language,
         args.backend,
+        args.model_precision,
+        args.offline,
     )
     await server.run(partial(DispatchEventHandler, wyoming_info, loader))
 
